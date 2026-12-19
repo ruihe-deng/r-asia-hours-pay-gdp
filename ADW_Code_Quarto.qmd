@@ -1,0 +1,768 @@
+---
+title: "At what level of income do Asian economies start reducing working hours while continuing to grow?"
+subtitle: "Supporting question: Are Asia's poorer economies catching up with richer ones in productivity and pay, and gaining free time?"
+date: today
+format:
+  pdf:
+    toc: true
+    number-sections: true
+execute:
+  warning: false
+  message: false
+editor_options:
+  chunk_output_type: inline
+---
+
+# Pre-Data Wrangling Setup
+
+```{r}
+# Install and load required packages
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+packages <- c("tidyverse", "ggplot2", "ggrepel", "readr", "svglite")
+for (pkg in packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, quiet = TRUE)
+  }
+  library(pkg, character.only = TRUE)
+}
+```
+
+# Data Collection and Cleaning
+
+```{r}
+# Purpose: Clean and merge World Bank GDP and ILO labour datasets (2015–2024)
+# Inputs:
+#   - API_NY.GDP.PCAP.PP.KD_DS2_en_csv_v2_1629.csv
+#   - HOW_2EMP_SEX_NB_A-20261106T1356.csv
+#   - GDP_2HRW_NOC_NB_A-20261106T1359.csv
+#   - LAP_2GDP_NOC_RT_A-20261106T1359.csv
+# Output:
+#   - asia_hours_pay_gdp_2015_2024.csv
+# Unit of analysis: One row per country and year (27 countries x 10 years = 270 rows)
+
+# 1. Define target countries and years ----
+target_countries <- c(
+  "India", "China", "Thailand", "Singapore", "Japan", "South Korea",
+  "Bangladesh", "Pakistan", "Sri Lanka", "Nepal", "Bhutan", "Maldives",
+  "Mongolia", "Malaysia", "Vietnam", "Indonesia", "Philippines", "Cambodia",
+  "Laos", "Myanmar", "Brunei", "Timor-Leste", "Kazakhstan", "Uzbekistan",
+  "Kyrgyzstan", "Tajikistan", "Turkmenistan"
+)
+
+years <- 2015:2024
+
+# 2. Clean World Bank GDP per capita (PPP) ----
+dat_wb <- read_csv("API_NY.GDP.PCAP.PP.KD_DS2_en_csv_v2_1629.csv", skip = 4) |>
+  mutate(
+    country = case_match(
+      `Country Name`,
+      "Korea, Rep." ~ "South Korea",
+      "Viet Nam" ~ "Vietnam",
+      "Lao PDR" ~ "Laos",
+      "Kyrgyz Republic" ~ "Kyrgyzstan",
+      "Brunei Darussalam" ~ "Brunei",
+      .default = `Country Name`
+    )
+  ) |>
+  filter(country %in% target_countries) |>
+  select(country, iso3 = `Country Code`, `2015`:`2024`) |>
+  pivot_longer(
+    cols = `2015`:`2024`,
+    names_to = "year",
+    values_to = "gdp_pc_ppp"
+  ) |>
+  mutate(year = as.numeric(year))
+
+# 3. Clean ILO weekly working hours ----
+dat_hours <- read_csv("HOW_2EMP_SEX_NB_A-20261106T1356.csv") |>
+  filter(sex.label == "Total", time %in% years) |>
+  mutate(
+    country = case_match(
+      ref_area.label,
+      "Republic of Korea" ~ "South Korea",
+      "Viet Nam" ~ "Vietnam",
+      "Lao People's Democratic Republic" ~ "Laos",
+      "Brunei Darussalam" ~ "Brunei",
+      .default = ref_area.label
+    ),
+    hours_real_data = case_when(
+      obs_status.label == "Real value" ~ "real",
+      .default = "modelled"
+    )
+  ) |>
+  filter(country %in% target_countries) |>
+  select(country, year = time, weekly_hours = obs_value, hours_real_data)
+
+# 4. Clean ILO output per hour ----
+dat_output <- read_csv("GDP_2HRW_NOC_NB_A-20261106T1359.csv") |>
+  filter(time %in% years) |>
+  mutate(
+    country = case_match(
+      ref_area.label,
+      "Republic of Korea" ~ "South Korea",
+      "Viet Nam" ~ "Vietnam",
+      "Lao People's Democratic Republic" ~ "Laos",
+      "Brunei Darussalam" ~ "Brunei",
+      .default = ref_area.label
+    )
+  ) |>
+  filter(country %in% target_countries) |>
+  select(country, year = time, output_per_hour = obs_value)
+
+# 5. Clean ILO labour income share ----
+dat_labour <- read_csv("LAP_2GDP_NOC_RT_A-20261106T1359.csv") |>
+  filter(time %in% years) |>
+  mutate(
+    country = case_match(
+      ref_area.label,
+      "Republic of Korea" ~ "South Korea",
+      "Viet Nam" ~ "Vietnam",
+      "Lao People's Democratic Republic" ~ "Laos",
+      "Brunei Darussalam" ~ "Brunei",
+      .default = ref_area.label
+    )
+  ) |>
+  filter(country %in% target_countries) |>
+  select(country, year = time, labour_share_pct = obs_value)
+
+# 6. Check keys before joining ----
+dat_wb |> count(country, year) |> filter(n > 1)
+dat_hours |> count(country, year) |> filter(n > 1)
+dat_output |> count(country, year) |> filter(n > 1)
+dat_labour |> count(country, year) |> filter(n > 1)
+
+# 7. Merge all datasets and calculate pay_per_hour ----
+dat_final <- dat_wb |>
+  left_join(dat_hours, join_by(country, year)) |>
+  left_join(dat_output, join_by(country, year)) |>
+  left_join(dat_labour, join_by(country, year)) |>
+  mutate(pay_per_hour = round(output_per_hour * labour_share_pct / 100, 2)) |>
+  select(
+    country, iso3, year, gdp_pc_ppp,
+    weekly_hours, hours_real_data,
+    output_per_hour, labour_share_pct, pay_per_hour
+  ) |>
+  arrange(country, year)
+
+# 8. Check joins and final dataset ----
+nrow(dat_final) # Should be 270
+anti_join(dat_wb, dat_hours, join_by(country, year))
+anti_join(dat_wb, dat_output, join_by(country, year))
+anti_join(dat_wb, dat_labour, join_by(country, year))
+summary(dat_final)
+
+dat_final |>
+  filter(year == 2024, country %in% c("India", "Singapore")) |>
+  select(country, weekly_hours, pay_per_hour)
+
+# 9. Save final CSV ----
+write_csv(dat_final, "asia_hours_pay_gdp_2015_2024.csv")
+
+```
+
+# Data Preparation
+
+```{r}
+# Disable scientific notation for numerical output.
+options(scipen = 999)
+
+# Load the cleaned dataset for the following analysis.
+asia <- read_csv("asia_hours_pay_gdp_2015_2024.csv")
+
+
+# Select six economies to highlight.
+focus <- c("India", "China", "Thailand", "Japan", "South Korea", "Singapore")
+
+# World Bank FY2017 classification: 2015 GNI per capita (Atlas method).
+# Source: World Bank (2017), World Development Indicators, country classification table.
+# https://documents1.worldbank.org/curated/en/661311618822193354/pdf/World-Development-Indicators-2017.pdf
+# https://datahelpdesk.worldbank.org/knowledgebase/articles/906519-world-bank-country
+high_income <- c("BRN", "JPN", "KOR", "SGP")
+
+# Use the same colours in both graphs.
+# Generate different shades of orange and green for the selected economies.
+poorer_colours <- colorRampPalette(c("#B33C00", "#F5A623"))(3)
+richer_colours <- colorRampPalette(c("#006B50", "#66C2A4"))(3)
+
+# Assign colours to individual countries.
+names(poorer_colours) <- c("China", "Thailand", "India")
+names(richer_colours) <- c("Singapore", "Japan", "South Korea")
+
+# Combine income group and individual country colours.
+income_colours <- c(
+  "Poorer" = "#D55E00",
+  "Richer" = "#009E73",
+  poorer_colours,
+  richer_colours
+)
+
+# Use similar shades to distinguish countries within each income group.
+country_colours <- c(
+  "China" = "#B33C00",
+  "Thailand" = "#E66B00",
+  "India" = "#F5A623",
+  "Singapore" = "#006B50",
+  "Japan" = "#009E73",
+  "South Korea" = "#36BFA6"
+)
+
+# Combine low- and middle-income economies.
+asia_grouped <- asia |>
+  mutate(income_group = if_else(iso3 %in% high_income, "Richer", "Poorer"))
+
+# Check which countries belong to each income group at the start of the observation period.
+asia_grouped |>
+  filter(year == 2015) |>
+  select(country, income_group) |>
+  arrange(income_group, country)
+
+asia_grouped |>
+  filter(year == 2015) |>
+  count(income_group)
+
+```
+
+World Bank's FY2017 classification based on 2015 GNI per capita (Atlas method). The poorer group includes low- and middle-income economies. The richer group includes only high-income economies. The group membership is constant for the period 2015-2024. The average is calculated as a group average with equal weights per economy (instead of population-weighted).
+
+# Figure 1 — Free-time gains by income level
+
+```{r}
+# Put 2015 and 2024 side by side for each economy
+hours_2015 <- asia |>
+  filter(year == 2015) |>
+  select(country, gdp_2015 = gdp_pc_ppp, hours_2015 = weekly_hours)
+
+hours_2024 <- asia |>
+  filter(year == 2024) |>
+  select(country, gdp_2024 = gdp_pc_ppp, hours_2024 = weekly_hours)
+
+hours_change <- hours_2015 |>
+  left_join(hours_2024, by = "country") |>
+  mutate(
+    free_time_gain = hours_2015 - hours_2024,
+    gdp_growth = (gdp_2024 / gdp_2015 - 1) * 100,
+    income_band = case_when(
+      gdp_2015 < 5000 ~ "Under $5k",
+      gdp_2015 < 10000 ~ "$5-10k",
+      gdp_2015 < 20000 ~ "$10-20k",
+      gdp_2015 < 40000 ~ "$20-40k",
+      TRUE ~ "Over $40k"
+    )
+  )
+
+nrow(hours_change) # Should be 27
+```
+
+## Calculation of Free-time gains and income bands
+
+We concentrate on the first year of the period (2015) and the last year (2024) to measure the overall change between them. The period includes the disruption caused by COVID-19 in 2020–2021. We first created a dataset for 2015 and another for 2024. We then join them by country to get one row per economy.
+
+- **Free-time gain:** 2015 weekly hours minus 2024 weekly hours. Positive means fewer hours worked currently (i.e. fewer hours of work are required) and negative means more hours worked currently.
+- **GDP growth:** Growth in per capita GDP between 2015 and 2024 (in %).
+- **Income band:** We put each economy into one of five groups depending on its 2015 per capita GDP. We used the starting year in order to see what each economy was like at the beginning.
+
+
+```{r}
+# Average free-time gain in each income band
+# Crisis-affected economies are left out of the averages
+crisis <- c("Sri Lanka", "Myanmar", "Timor-Leste")
+
+band_summary <- hours_change |>
+  filter(!country %in% crisis) |>
+  group_by(income_band) |>
+  summarise(
+    economies = n(),
+    avg_gain = round(mean(free_time_gain), 1),
+    median_gdp_growth = round(median(gdp_growth)),
+    gdp_mid = exp(mean(log(gdp_2015)))  # label position on the log axis
+  )
+
+band_summary
+```
+
+We have excluded Sri Lanka, Myanmar and Timor-Leste from our band averages as Sri Lanka had an economic crisis, Myanmar had a military coup in 2021, and Timor-Leste has very volatile GDP changes due to oil. Therefore the changes are not really due to working hours. But we included them as grey points in the graph. We also have the same 4 economies as the richer group of economies that we used in Figures 3 & 4 for the highest band (above $40k) which includes Brunei, Japan, South Korea and Singapore.
+
+```{r, fig.width=9, fig.height=5.5}
+fig1 <- ggplot(hours_change, aes(gdp_2015, free_time_gain)) +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_vline(xintercept = c(5000, 10000, 20000, 40000), linetype = "dotted", colour = "grey60") +
+  geom_point(colour = "grey70", size = 2.3) +
+  geom_point(data = filter(hours_change, country %in% focus), aes(colour = country), size = 3.5) +
+  geom_text_repel(data = filter(hours_change, country %in% focus), aes(label = country), size = 3.3) +
+  geom_text(data = band_summary, aes(gdp_mid, 9.5, label = paste0(income_band, "\navg ", avg_gain, " hrs")),
+            size = 3, colour = "grey30") +
+  scale_colour_manual(values = country_colours) +
+  scale_x_log10(labels = scales::label_comma(prefix = "$")) +
+  labs(
+    title = "Richer Asian economies gained free time, the poorest did not",
+    subtitle = "Change in weekly working hours 2015-2024, by GDP per capita in 2015",
+    x = "GDP per capita in 2015 (PPP, constant 2021 $, log scale)",
+    y = "Free-time gain (hours per week)",
+    caption = "Source: ILOSTAT (ILO modelled estimates, Nov. 2025); World Bank WDI.\nFree-time gain = weekly hours in 2015 minus 2024. Band averages exclude Sri Lanka, Myanmar and Timor-Leste."
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none", plot.title = element_text(face = "bold"))
+
+fig1
+ggsave("figures/fig1_free_time_vs_income.pdf", fig1, width = 9, height = 5.5)
+```
+
+## Visualisation Design Explanation
+
+In the scatterplot we show the changes in the weekly hours worked (2015 to 2024) versus the GDP per capita (2015) of each of the economies.
+
+- **Dotted vertical lines:** The dotted vertical lines separate the five income bands. The average gains in the free-time of each of the groups are reported at the top in order to know the groups which had shorter work-weeks in 2024 relative to 2015.
+
+- **Horizontal line 0:** We have a horizontal line (0) in order to separate the economies where the individuals worked fewer hours per week (in 2024) relative to 2015 (above the line) from those who worked more (below the line).
+
+- **Colours:** We use the same colours as in Figures 3 and 4 for the six economies we focus on, being orange for the poorer and green for the richer. We used grey for the rest of the economies, in order to highlight the general picture but without too much emphasis.
+
+- **Labels:** The name of the country is written next to the coloured points. In this way, we do not only rely on colours to read the graph. geom_text_repel() is used so the labels don’t overlap.
+
+- **Log scale:** GDP per capita is shown on a log scale. Without it, Singapore is so much richer than the others that every other economy would be squeezed into the left side of the graph.
+
+# Figure 2 — How the six focus economies moved
+```{r, fig.width=9, fig.height=5.5}
+paths <- asia |>
+  filter(country %in% focus, year %in% c(2015, 2024))
+
+path_labels <- hours_change |>
+  filter(country %in% focus) |>
+  mutate(label = paste0(country, ": ", round(hours_2024 - hours_2015, 1), " hrs/week, GDP +", round(gdp_growth), "%"))
+
+fig2 <- ggplot(paths, aes(gdp_pc_ppp, weekly_hours, colour = country)) +
+  geom_line(aes(group = country), linewidth = 1.1, arrow = arrow(length = unit(0.25, "cm"))) +
+  geom_text_repel(data = path_labels, aes(gdp_2024, hours_2024, label = label),
+                  colour = "grey20", size = 3, nudge_y = -1.2) +
+  scale_colour_manual(values = country_colours) +
+  scale_x_log10(labels = scales::label_comma(prefix = "$")) +
+  labs(
+    title = "Six economies, six paths",
+    subtitle = "Arrows run from 2015 to 2024. Right = richer, down = shorter working week",
+    x = "GDP per capita (PPP, constant 2021 $, log scale)",
+    y = "Average weekly hours worked",
+    caption = "Source: ILOSTAT (ILO modelled estimates, Nov. 2025); World Bank WDI.\nIndia's hours are modelled before 2020; Japan's are fully modelled."
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none", plot.title = element_text(face = "bold"))
+
+fig2
+ggsave("figures/fig2_focus_country_paths.pdf", fig2, width = 9, height = 5.5)
+```
+
+## Visualisation Design Explanation
+
+We present the general picture across income bands in Figure 1. In Figure 2, we use arrows to represent changes in GDP per capita and average hours of work per week for each of the 6 focus economies over the period 2015–2024.
+
+- **Arrows:** Each arrow starts at the economy’s position in 2015 and ends at its position in 2024. If the arrow points to the right, it means that GDP per capita increased. If it points downward, it means that average hours of work per week decreased.
+
+- **Labels:** We label each arrow with the name of the country, the change in hours of work per week and the percentage change in GDP per capita.  So that we can see both changes without having to back-calculate the changes from the axes.
+
+- **Colours:** We apply the same colours used in the other figures (poor group = orange, rich group = green). This way we can follow the 6 focus economies throughout this report. 
+
+# Discussion of Figures 1 and 2
+
+- **Figure 1:** For the lowest income group (below $5k), the average working week was 0.9 hours longer in 2024 compared to 2015. The $5–10k income group had roughly the same average work week. The first income group to see a decrease in the average work week was the $40k and above) with 2.2 hours reduction of the work week per week. Median GDP per capita growth ranged from 14% to 41% across the 5 groups. For the 3 highest income groups there was a shorter work week with the GDP per capita growth.
+
+- **Figure 2:** For the 6 focus economies there was variance in the change over the same period. The average work week declined by almost 6 hours in South Korea. The GDP per capita grew by 23%. China had the highest GDP per capita growth among the 6 economies (60%), but its work week shortened by only 1.7 hours. Japan had a decline in the work week by roughly 2 hours with 6% growth in the GDP per capita. Singapore is an interesting case where it had the highest GDP per capita of all in the sample but slightly increased the work week. The average work week in 2024 was 44.6 hours per week in Singapore which is close to 45.7 hours/week worked in India.
+
+
+# Answer to the Main Research Question
+
+Our results imply that the minimum initial level of income where the average workweek decreased (with increasing GDP per capita) is in the range $10,000 - 20,000 (Income bands correspond to GDP per capita in 2015 in terms of PPP.)
+
+Up to $5000 the average workweek increased by 0.9 hours.
+
+From $5000 to $10,000 the average workweek increased only by 0.1 hour. Workweek is broadly unchanged. From $10,000 to 20,000 the average workweek declined by 0.9 hours. The maximum fall in the average workweek is 2.2 hours per week, which occurs in the highest income level ($40,000+). These averages cover 24 economies after excluding Sri Lanka, Myanmar and Timor-Leste. Note that we see a regional pattern comparing 2015 to 2024, but we don't know if the fall in work hours started once an individual economy crossed the $10,000 mark. For example, in 2015, Singapore already fell into the highest income band. And its workweek rose slightly.
+
+Also, we should be careful about interpreting the 3.4 hour per week decline in India. This was an earlier set of numbers and was modelled, whereas the later years had survey data. This difference in coverage could partially explain the decline that we observe.
+
+
+# Figure 3 — Productivity and pay gap
+## Calculation of absolute and relative gaps
+
+We filter the data to look at the beginning (2015) and end (2024) of our observation period.
+
+We reshape the groups by income into different columns for the calculation of:
+
+- **Absolute gap:** The difference between the mean of the richer and poorer group.
+
+- **Relative gap:** The percentage of the absolute gap to the mean of the richer group.
+
+- **Midpoint:** This is a point that falls exactly half-way between the two group means. It is used to locate the difference labels on the graph.
+
+The relative difference identifies if lower-income economies are improving their productivity and pay performance in comparison to higher-income economies (in % terms). The absolute difference indicates whether the dollar per hour difference between the two groups is increasing or decreasing.
+
+Although lower-income economies originate from a lower base, they can demonstrate a high percentage rate of improvement but this does not necessarily equate to a large dollar per hour improvement. Therefore, even though the relative difference may reduce, the absolute difference can simultaneously increase.
+
+```{r}
+# Reshape productivity and pay into two indicators.
+# pivot_longer() turns selected columns into rows by combining productivity and hourly labour income into a common structure so that we can plot both indicators using one ggplot()
+convergence_data <- asia_grouped |>
+  pivot_longer(c(output_per_hour, pay_per_hour),
+               names_to = "indicator", values_to = "value") |>
+  mutate(indicator = factor(indicator,
+    levels = c("output_per_hour", "pay_per_hour"),
+    labels = c(
+      "Productivity per hour (Int$ PPP)",
+      "Average labour income per hour (Int$ PPP)"
+    )))
+  
+# Calculate annual group means.
+# .groups = "drop" to remove the grouping structure from the resulting dataset.
+group_means <- convergence_data |>
+  group_by(year, income_group, indicator) |>
+  summarise(mean_value = mean(value), .groups = "drop")
+
+# Calculate absolute and relative gaps in the first and last years.
+# Use pivot_wider() to convert income groups into separate columns, so that we can calculate the gaps between them.
+gap_data <- group_means |>
+  filter(year %in% c(2015, 2024)) |>
+  pivot_wider(names_from = income_group, values_from = mean_value) |>
+  mutate(gap = Richer - Poorer,
+         relative_gap = (1 - Poorer / Richer) * 100,
+         midpoint = (Richer + Poorer) / 2,
+         gap_label = paste0("Absolute Gap: ", round(gap, 1),
+                            "\nRelative Gap: ", round(relative_gap, 1), "%"))
+```
+
+
+```{r, fig.width=9, fig.height=6}
+# Plot productivity and hourly labour income.
+fig3 <- ggplot(convergence_data, aes(year, value, colour = income_group)) +
+
+  # Display non-focused economies as transparent grey points.
+  geom_point(
+    data = filter(convergence_data, !country %in% focus),
+    colour = "grey65", alpha = 0.3, size = 1
+  ) +
+
+  # Highlight focused countries using individual colours.
+  geom_point(
+    data = filter(convergence_data, country %in% focus),
+    aes(colour = country),
+    alpha = 0.65, size = 2.5
+  ) +
+
+  # Connect annual group means using thin lines.
+  geom_line(
+    data = group_means,
+    aes(y = mean_value, group = income_group),
+    linewidth = 0.5
+  ) +
+
+# Draw vertical dashed lines representing the absolute gaps.
+  geom_segment(
+    data = gap_data,
+    aes(x = year, xend = year, y = Poorer, yend = Richer),
+    colour = "grey40",
+    linetype = "dashed",
+    linewidth = 0.5,
+    inherit.aes = FALSE
+  ) +
+
+  # Display absolute gaps in 2015 and 2024.
+  geom_segment(
+    data = filter(gap_data, year == 2024),
+    aes(x = year, xend = year + 2.2,
+        y = midpoint, yend = midpoint),
+    colour = "grey60",
+    linewidth = 0.2,
+    inherit.aes = FALSE
+  ) +
+
+  # Position the 2015 gap label to the left of the data.
+  geom_text(
+    data = filter(gap_data, year == 2015),
+    aes(year, midpoint, label = gap_label),
+    nudge_x = -0.3, hjust = 1,
+    size = 2, inherit.aes = FALSE
+  ) +
+
+  # Position the 2024 gap label beyond the country labels.
+  geom_text(
+    data = filter(gap_data, year == 2024),
+    aes(year, midpoint, label = gap_label),
+    nudge_x = 2.3,
+    hjust = 0,
+    size = 2.8,
+    inherit.aes = FALSE
+  ) +
+
+  # Label selected countries using their individual colours.
+  geom_text_repel(
+    data = filter(convergence_data, country %in% focus, year == 2024),
+    aes(label = country, colour = country),
+    direction = "y",
+    nudge_x = 0.5,
+    hjust = 0,
+    size = 2.8,
+    box.padding = 0.2,
+    point.padding = 0.1,
+    segment.colour = "grey70",
+    segment.size = 0.2,
+    segment.alpha = 0.6,
+    min.segment.length = 0,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+
+  # Display the two indicators in separate panels.
+  facet_wrap(~ indicator, scales = "free_y", nrow = 2) +
+
+  # Display only income groups in the legend.
+  scale_colour_manual(
+    values = income_colours,
+    breaks = c("Poorer", "Richer"),
+    labels = c("Poorer group mean", "Richer group mean"),
+    name = NULL
+  ) +
+
+  # Provide additional space for annotations.
+  scale_x_continuous(
+    breaks = c(2015, 2018, 2021, 2024),
+    expand = expansion(add = c(2.5, 4.5))
+  ) +
+
+  labs(
+    title = "Are poorer Asian economies catching up with richer economies?",
+    subtitle = "2015-2024 | Lines show annual group means",
+    x = "Year",
+    y = "Value per hour",
+    colour = "Income group",
+    caption = "Grey points represent other economies.\nDashed lines show absolute gaps; relative gap = (1 - poorer mean / richer mean) x 100%.\nIncome classification: World Bank (2017)."
+  ) +
+
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 9),
+    legend.margin = margin(0, 0, 0, 0),
+    legend.box.spacing = unit(0, "cm"),
+    legend.key.width = unit(0.8, "cm"),
+    plot.caption = element_text(
+      size = 8,
+      hjust = 0,
+      colour = "grey40"
+    )
+  )
+fig3  
+```
+
+## Visualisation Design Explanation
+
+A faceted scatter plot is used to compare productivity and the average wage rate (average labour income per hour) in 27 economies in Asia over 2015-2024.
+
+- **Colours:** The colour schemes of orange-green contrasting pairs provide a way to show poorer/richer economies. Also, specific colours are used to identify the six focus economies. Grey dots are used for other 21 economies.
+
+- **Transparency and point size:** Points of selected countries are presented with different transparency and size to emphasize them and also avoid overlap of points without changing the positions of the data.
+
+- **Group mean lines:** Using thin lines to link annual group mean data to identify economic trends during the observation period.
+
+- **Gap annotations:** Dashed vertical lines to indicate absolute gaps among the income groups in 2015 and 2024. Absolute and relative gaps are shown to evaluate economic convergence.
+
+- **Faceting:** The productivity and average labour income are shown in separate panels and the y-axis scales are separate so we can easily see the different numerical ranges.
+
+- **Labels:** The country names are associated with the last observation and we use geom_text_repel() to avoid excessive overlapping. We also add some horizontal space and fine lines to make it easier to read.
+
+- **Theme and legend:** Minimise theme & simplify the legend. This reduces the clutter and draws attention to the data and groups trends.
+
+
+```{r}
+# Compare absolute and relative gaps at the start and end of the study.
+gap_data |>
+  select(indicator, year, Poorer, Richer, gap, relative_gap)
+```
+
+A decreasing relative gap means that the proportional catch-up is taking place despite the increase of absolute gap. The two indicators should be considered jointly.
+
+# Figure 4 — Economic progress and free-time gains
+
+```{r}
+# Calculate changes between 2015 and 2024 for each economy.
+# pivot_wider helps reshape the data to calculate changes in productivity, hourly income and weekly working hours between 2015 and 2024.
+
+growth_data <- asia_grouped |>
+  filter(year %in% c(2015, 2024)) |>
+  select(country, income_group, year, output_per_hour, pay_per_hour, weekly_hours) |>
+  pivot_wider(names_from = year,
+              values_from = c(output_per_hour, pay_per_hour, weekly_hours)) |>
+  mutate(productivity_growth = (output_per_hour_2024 / output_per_hour_2015 - 1) * 100,
+         pay_growth = (pay_per_hour_2024 / pay_per_hour_2015 - 1) * 100,
+         free_time_gain = weekly_hours_2015 - weekly_hours_2024)
+```
+
+```{r}
+# Plot the relationship between productivity growth, hourly pay growth and free-time gains.
+fig4 <- ggplot(growth_data, aes(productivity_growth, free_time_gain,
+                        size = pay_growth)) +
+
+  # Add a horizontal reference line to distinguish reductions
+  # from increases in weekly working hours.
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey50",
+    linewidth = 0.4
+  ) +
+
+  # Add a vertical reference line to distinguish productivity
+  # growth from decline, creating four analytical quadrants.
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    colour = "grey50",
+    linewidth = 0.4
+  ) +
+
+  # Display non-focused economies as transparent grey bubbles.
+  geom_point(
+    data = filter(growth_data, !country %in% focus),
+    colour = "grey65",
+    alpha = 0.3
+  ) +
+
+  # Highlight focused countries using their individual colours.
+  geom_point(
+    data = filter(growth_data, country %in% focus),
+    aes(colour = country),
+    alpha = 0.8,
+    show.legend = c(colour = FALSE, size = TRUE)
+  ) +
+
+  # Label focused countries and reduce overlap between labels and bubbles.
+  geom_text_repel(
+    data = filter(growth_data, country %in% focus),
+    aes(label = country, colour = country),
+    size = 3.5,
+    box.padding = 0.5,
+    point.padding = 0.6,
+    segment.colour = NA,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+
+  # Maintain consistent country colours across both plots.
+  scale_colour_manual(
+    values = income_colours,
+    guide = "none"
+  ) +
+
+  # Represent hourly pay growth through bubble size while limiting visual clutter.
+  scale_size_continuous(
+    range = c(2, 9),
+    breaks = c(-25, 0, 25, 50)
+  ) +
+
+  # Provide additional space around the data for country labels.
+  scale_x_continuous(
+    expand = expansion(mult = 0.08)
+  ) +
+
+  scale_y_continuous(
+    expand = expansion(mult = 0.08)
+  ) +
+
+  # Define the research question, observation period, labels and caption.
+  labs(
+    title = "Does economic progress translate into more free time?",
+    subtitle = "2015–2024",
+    x = "Productivity growth (%)",
+    y = "Free-time gains (hours/week)",
+    size = "Hourly pay growth (%)",
+    caption = "Orange: poorer economies; green: richer economies; grey: other economies.\nFree-time gains are measured by reductions in weekly working hours.\nIncome classification: World Bank (2017)."
+  ) +
+
+  # Apply a minimal theme and maintain consistency with the previous plot.
+  theme_minimal() +
+
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 9),
+    legend.margin = margin(0, 0, 0, 0),
+    legend.box.spacing = unit(0, "cm"),
+    plot.caption = element_text(
+      size = 8,
+      hjust = 0,
+      colour = "grey40"
+    )
+  )
+fig4
+```
+
+## Visualisation Design Explanation
+
+Two dashed reference lines are added at zero to divide the
+plot into four quadrants:
+
+- top right - productivity growth and shorter working hours
+- bottom right - productivity growth and longer working hours
+- top left - productivity decay and shorter working hours
+- bottom left - productivity decay and longer working hours.
+
+ This therefore enables a comparison to be made between both the economic and labour market developments of different economies to assess whether there is an associated rise in leisure time alongside productivity growth.
+
+# Discussion of Figures 3 and 4
+
+Figures 3 and 4 highlight differing trends in both economic and social development for Asian economies. Figure 3 indicates that relative to more economically developed countries, less well off economies are increasingly catching up in both productivity and labour income per hour.  
+
+But overall, as we see from Figure 4, one does not find consistently that as the economy gets better, the number of hours worked per week falls. For instance, China has much greater productivity growth but South Korea much bigger increases in free time.
+These results suggest that economic convergence and free-time convergence do not necessarily occur at the same pace.
+
+
+# Answer to the Supporting Research Question
+
+The findings provide evidence of partial economic convergence among Asian economies between 2015 and 2024.
+
+Poorer economies are catching up with richer economies in relative terms:
+
+- The relative productivity gap decreased from **81.0% to 78.6%**.
+- The relative hourly labour income gap decreased from
+  **81.0% to 79.4%**.
+
+However, absolute economic disparities increased for both indicators.
+
+Furthermore, economic catch-up has not been accompanied by
+comparable free-time gains. Richer economies experienced greater
+reductions in average weekly working hours than poorer economies.
+
+Therefore, **poorer Asian economies are gradually catching up
+economically, but not in terms of working-hour reductions.**
+
+# Save Figures for the Report (vector format)
+
+```{r}
+# Run once in the console first: install.packages("svglite")
+dir.create("figures", showWarnings = FALSE)
+
+ggsave("figures/fig1.svg", fig1, width = 7, height = 4.5)
+ggsave("figures/fig2.svg", fig2, width = 7, height = 4.5)
+ggsave("figures/fig3.svg", fig3, width = 7, height = 5.5)
+ggsave("figures/fig4.svg", fig4, width = 7, height = 4.5)
+
+ggsave("figures/fig1.pdf", fig1, width = 7, height = 4.5)
+ggsave("figures/fig2.pdf", fig2, width = 7, height = 4.5)
+ggsave("figures/fig3.pdf", fig3, width = 7, height = 5.5)
+ggsave("figures/fig4.pdf", fig4, width = 7, height = 4.5)
+
+list.files("figures")
+```
+
+# Limitations
+
+Our dataset does not contain direct measurements of free time.
+Therefore, we use reductions in weekly working hours as an
+indirect measure of free-time gains.
+
+Our analysis also does not explain why some economies achieve
+greater reductions in working hours than others. Factors such
+as labour policies, working culture and employment structures
+are beyond the scope of this analysis.
+
+
+# References
+
+- World Bank (2017). *World Development Indicators 2017*. Washington, DC: World Bank. FY2017 income classification, based on 2015 GNI per capita. [Publication and classification tables](https://documents1.worldbank.org/curated/en/661311618822193354/pdf/World-Development-Indicators-2017.pdf).
+
+- World Bank. [Country and Lending Groups (including historical classifications)](https://datahelpdesk.worldbank.org/knowledgebase/articles/906519-world-bank-country).
